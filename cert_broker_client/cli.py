@@ -1,4 +1,4 @@
-"""Command-line certificate acquisition client."""
+"""Command-line entry point for the standalone certificate client."""
 import argparse
 from pathlib import Path
 
@@ -7,10 +7,10 @@ from .deploy import DeploymentError, deploy_nginx
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="cert-broker-dehydrated")
+    parser = argparse.ArgumentParser(prog="cert-broker-client")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    request = sub.add_parser("request", help="submit a local CSR and save a validated fullchain")
+    request = sub.add_parser("request", help="submit a local CSR and check the returned leaf")
     request.add_argument("--broker-url", required=True)
     request.add_argument("--csr", type=Path, required=True)
     request.add_argument("--client-cert", type=Path, required=True)

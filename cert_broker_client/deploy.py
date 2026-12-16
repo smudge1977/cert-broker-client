@@ -1,4 +1,4 @@
-"""Failure-safe nginx certificate installation and reload hook."""
+"""nginx certificate installation, validation and reload helper."""
 import argparse
 import os
 import shutil
@@ -53,7 +53,7 @@ def _run(command: list[str], message: str) -> None:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Install a validated fullchain and reload nginx safely")
+    parser = argparse.ArgumentParser(description="Install a fullchain and validate and reload nginx")
     parser.add_argument("fullchain")
     parser.add_argument("destination")
     parser.add_argument(

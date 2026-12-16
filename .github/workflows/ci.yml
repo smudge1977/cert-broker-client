@@ -19,4 +19,6 @@ jobs:
           cache: pip
       - run: python -m pip install -e '.[dev]'
       - run: python -m pytest -q
-      - run: python -m compileall -q cert_broker_dehydrated
+      - run: python -m compileall -q cert_broker_client
+      - run: cert-broker-client --help
+      - run: cert-broker-deploy-nginx --help

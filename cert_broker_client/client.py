@@ -1,6 +1,7 @@
-"""CSR submission and response validation for cert-broker-core."""
+"""CSR submission and leaf response checks for cert-broker-core."""
 import json
 from dataclasses import dataclass
+from importlib.metadata import version
 from pathlib import Path
 
 import requests
@@ -42,7 +43,7 @@ def request_certificate(
             cert=(str(client_cert), str(client_key)),
             verify=str(server_ca) if server_ca else True,
             timeout=timeout,
-            headers={"User-Agent": "cert-broker-dehydrated/0.1.0"},
+            headers={"User-Agent": f"cert-broker-client/{version('cert-broker-client')}"},
         )
     except requests.RequestException as exc:
         raise BrokerClientError(f"broker request failed: {exc}") from exc
