@@ -4,11 +4,11 @@ A standalone CSR client and nginx deployment helper for [cert-broker-core](https
 
 ## Current scope
 
-The client has two one-shot commands: `request` submits an existing CSR, and `deploy-nginx` installs an existing fullchain. Separate local automation must create and retain the service private key, generate the CSR, decide when to renew, schedule requests and invoke deployment. The client does not yet manage certificate expiry, renewal schedules, key rotation or multiple certificates.
+The client supports one-shot CSR requests and `renew` for expiry-driven renewals. It can create or reuse an EC P-256 service key (or RSA-2048), keeping its permissions at `0600`. Keys are reused by default. `--rotate-key` creates a separate `.pending` key and activates it only with its matching certificate.
 
 The requesting host keeps its service private key. The client sends only the signed PKCS#10 CSR to the broker over verified HTTPS with mutual TLS. The broker authorizes the requested names and, when configured for ACME, owns the ACME account and DNS credentials and speaks ACME v2 to its CA. The client-facing `/renew` endpoint is a custom API, not an ACME server. The broker can also use a local CA issuer.
 
-The request command checks the CSR signature, returned DNS names and leaf public key. It parses the returned certificates but does **not** establish issued-chain trust, certificate validity dates or server usage. Normal verification of the broker's HTTPS identity is a separate trust decision; service clients must trust and validate the service certificate's issuer independently.
+The request command checks the CSR signature, returned DNS names and leaf public key, then validates the certificate chain, validity period, DNS identity and TLS-server extended usage. Public chains are checked against the operating-system trust store; use `--issued-ca` for a private/local CA bundle. This is separate from verifying the broker's HTTPS identity with `--server-ca`.
 
 ## Installation from source
 
@@ -26,30 +26,78 @@ The renamed distribution is not yet a released version. See [CHANGELOG.md](CHANG
 
 ## Request a certificate
 
-Create the service key and CSR locally before invoking the client:
+To create or reuse the service key and generate a CSR locally:
 
 ```sh
 cert-broker-client request \
   --broker-url https://broker.example.com/renew \
-  --csr ./site.csr \
+  --service-key ./site.key \
+  --name site.example.com \
   --client-cert ./broker-login.crt \
   --client-key ./broker-login.key \
   --output ./site.fullchain.pem
 ```
 
-The broker's HTTPS certificate is verified normally. For a private broker HTTPS CA, provide `--server-ca` explicitly. The broker login key is distinct from the service key; neither is sent as the service CSR.
+For an existing CSR, use `--csr ./site.csr` instead of `--service-key` and `--name`. Repeat `--name` to request a certificate with multiple DNS names. Add `--rotate-key` to create a new key at `./site.key.pending`; it does not overwrite the active service key.
+
+The broker's HTTPS certificate is verified normally. For a private broker HTTPS CA, provide `--server-ca` explicitly. For a private/local CA that issued the service certificate, provide its trust bundle with `--issued-ca`; a complete chain alone does not establish trust. The broker login key is distinct from the service key; neither is sent as the service CSR.
+
+## Scheduled renewal
+
+Use a TOML file to check multiple independent, single-name nginx certificates in one daily run:
+
+```toml
+version = 1
+broker_url = "https://broker.example.com/renew"
+client_cert = "/etc/cert-broker-client/broker.crt"
+client_key = "/etc/cert-broker-client/broker.key"
+renew_before_days = 30
+nginx_command = "nginx"
+reload_command = ["nginx", "-s", "reload"]
+# Set this for a private/local issuer; public chains use the system trust store.
+issued_ca = "/etc/cert-broker-client/issuer-ca.pem"
+
+[[certificates]]
+name = "site.example.com"
+service_key = "/var/lib/cert-broker-client/site.key"
+deployment_dir = "/etc/nginx/tls/site"
+
+[[certificates]]
+name = "api.example.com"
+service_key = "/var/lib/cert-broker-client/api.key"
+deployment_dir = "/etc/nginx/tls/api"
+```
+
+Paths in the manifest may be absolute or relative to the TOML file. Run `cert-broker-client renew --config /etc/cert-broker-client.toml` from a daily cron job or systemd timer. It skips healthy certificates, requests due renewals, validates the returned chain, atomically deploys each certificate/key pair, and reloads nginx only for renewed certificates. Failures are reported per certificate and produce a nonzero exit status without stopping checks for the other entries. A one-certificate invocation can use `renew` CLI options instead of a manifest. `--force` bypasses the expiry threshold; `--rotate-key` stages a new key and switches it with the certificate.
+
+The manifest's `service_key` is used to bootstrap a certificate and to stage an explicitly requested rotation. Once deployed, routine renewals reuse the active key under `deployment_dir/current/privkey.pem`. Protect the bootstrap and deployment directories, keep secure backups of service keys, and do not manually replace a key without issuing and activating its matching certificate. The `client_key` is the separate broker mTLS login credential; rotate it out of band, updating the configured certificate/key together. The client does not renew or rotate broker login credentials.
+
+## Lifecycle events
+
+Commands emit version 1 JSON Lines events to standard error. Each line is a UTF-8 JSON object with a UTC timestamp, severity, event name, outcome, local `run_id`, and a concise message; completion events include duration and exit status, and broker `request_id` is included when available. DNS names are bounded and sanitized; filesystem paths are omitted. Standard output carries human-readable results and usage/error diagnostics. Subprocess output is captured rather than copied into the event stream, and nginx commands have a 30-second timeout. Keys, credentials, CSRs, certificates and request bodies are never written to events.
+
+The required fields are `schema_version`, `timestamp`, `severity`, `event`, `outcome`, `run_id` and `message`. `request_id`, `name`, `duration_ms`, `reason` and `exit_status` are optional. Within schema version 1, field meanings remain stable; consumers should ignore unknown fields, and incompatible schema changes increment `schema_version`.
+
+With systemd, the JSON line is stored as journal `MESSAGE`; the JSON fields are not native indexed journal fields. For example:
+
+```sh
+journalctl -u cert-broker-renew.service -o cat | jq -R 'fromjson?'
+```
+
+Renewal runs use one correlation ID for all certificate entries. For separate one-shot request and deployment commands, pass the same `--run-id` to both and pass the request's `request_id` to `deploy-nginx-pair --request-id`. If event output is unavailable, the command fails rather than silently dropping events.
 
 ## Deploy to nginx
 
+For nginx, atomically activate the matching certificate and service key as a versioned pair:
+
 ```sh
-cert-broker-client deploy-nginx \
+cert-broker-client deploy-nginx-pair \
   --fullchain ./site.fullchain.pem \
-  --destination /etc/nginx/tls/site.fullchain.pem \
-  --nginx-command nginx \
-  --reload-command 'nginx -s reload'
+  --service-key ./site.key \
+  --deployment-dir /etc/nginx/tls/site
 ```
 
-The helper stages and replaces the fullchain, runs `nginx -t`, and reloads nginx. If validation or reload fails, it restores the previous file. It does not manage or rotate the service key. For containerized nginx, use executable wrappers appropriate for that environment.
+Configure the server block to use `/etc/nginx/tls/site/current/fullchain.pem` and `/etc/nginx/tls/site/current/privkey.pem`. The command verifies the key matches the leaf certificate, stages both files with restrictive key permissions, switches the `current` symlink atomically, runs `nginx -t`, and reloads nginx. On validation or reload failure, it restores the previous symlink target. Previous versions are retained (three by default) for recovery. The legacy `deploy-nginx` command remains available for fullchain-only setups. For containerized nginx, use executable wrappers appropriate for that environment.
 
 ## Relationship to Dehydrated
 
