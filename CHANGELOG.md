@@ -7,6 +7,10 @@
 - Document the existing one-shot workflow, its security checks and the planned
 	lifecycle scope without claiming those future features are implemented.
 - Audit Dehydrated lifecycle features and map planned client events to follow-up work.
+- Generate CSRs from locally created or reused service keys, with secure permissions and staged explicit key rotation.
+- Validate issued certificate chains against system trust or a configured private CA, including DNS identity, validity and TLS-server usage.
+- Atomically switch nginx certificate and private-key pairs through a versioned `current` symlink, with rollback and retention.
+- Emit versioned JSON Lines lifecycle events with run/request correlation and sanitized subprocess handling.
 
 ## 0.1.0 - 2026-12-07
 
