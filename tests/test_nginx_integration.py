@@ -12,7 +12,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from cert_broker_client.deploy import deploy_nginx_pair
+from cert_broker_client.deploy import DeploymentError, deploy_nginx_pair
 from tests.conftest import cert_pem
 
 
@@ -75,6 +75,11 @@ error_log {json.dumps(str(prefix_path / "error.log"))} notice;
 events {{ worker_connections 64; }}
 http {{
     access_log off;
+    client_body_temp_path {json.dumps(str(prefix_path / "client_body"))};
+    proxy_temp_path {json.dumps(str(prefix_path / "proxy"))};
+    fastcgi_temp_path {json.dumps(str(prefix_path / "fastcgi"))};
+    uwsgi_temp_path {json.dumps(str(prefix_path / "uwsgi"))};
+    scgi_temp_path {json.dumps(str(prefix_path / "scgi"))};
     server {{
         listen 127.0.0.1:{port} ssl;
         server_name site.example.com;
@@ -118,6 +123,49 @@ http {{
             validation_command=validation_command,
             name="site.example.com",
         )
+        _wait_for_fingerprint(port, second_fingerprint)
+
+        third_key = ec.generate_private_key(ec.SECP256R1())
+        third_chain, third_private_key = _write_identity(tmp_path / "third", third_key)
+        marker = tmp_path / "reload-attempted"
+        reload_script = (
+            "import hashlib, pathlib, socket, ssl, subprocess, sys, time\n"
+            "marker = pathlib.Path(sys.argv[1])\n"
+            "subprocess.run(sys.argv[4:], check=True)\n"
+            "if not marker.exists():\n"
+            "    marker.write_text('attempted')\n"
+            "    context = ssl._create_unverified_context()\n"
+            "    for _ in range(80):\n"
+            "        with socket.create_connection(('127.0.0.1', int(sys.argv[2])), timeout=1) as sock:\n"
+            "            with context.wrap_socket(sock, server_hostname='site.example.com') as tls:\n"
+            "                fingerprint = hashlib.sha256(tls.getpeercert(binary_form=True)).hexdigest()\n"
+            "        if fingerprint == sys.argv[3]:\n"
+            "            break\n"
+            "        time.sleep(0.1)\n"
+            "    else:\n"
+            "        sys.exit(2)\n"
+            "    marker.write_text('observed')\n"
+            "    sys.exit(1)\n"
+        )
+        third_fingerprint = x509.load_pem_x509_certificate(
+            third_chain.read_bytes()
+        ).fingerprint(hashes.SHA256()).hex()
+        with pytest.raises(DeploymentError, match="reload failed"):
+            deploy_nginx_pair(
+                third_chain,
+                third_private_key,
+                deployment_dir,
+                [
+                    sys.executable, "-c", reload_script, str(marker), str(port),
+                    third_fingerprint, *nginx_command, "-s", "reload",
+                ],
+                validation_command=validation_command,
+                name="site.example.com",
+            )
+        assert marker.read_text() == "observed"
+        assert x509.load_pem_x509_certificate(
+            (deployment_dir / "current" / "fullchain.pem").read_bytes()
+        ).fingerprint(hashes.SHA256()) == second_fingerprint
         _wait_for_fingerprint(port, second_fingerprint)
     finally:
         if started:

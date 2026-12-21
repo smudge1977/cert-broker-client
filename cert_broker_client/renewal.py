@@ -18,7 +18,7 @@ from .client import (
     request_certificate_for_names,
 )
 from .config import CertificateConfig, RenewalConfig
-from .deploy import DeploymentError, _validate_key_pair, deploy_nginx_pair
+from .deploy import DeploymentError, _validate_key_pair, deploy_nginx_pair, recover_deployment
 from .errors import BrokerClientError
 from .events import emit_event
 
@@ -71,6 +71,14 @@ def _renew_one(
     emit_event("renewal.certificate.started", "started", "Checking certificate renewal", name=certificate.name)
     deployment_dir.mkdir(parents=True, exist_ok=True, mode=0o750)
     with _renewal_lock(deployment_dir, certificate.name):
+        recover_deployment(
+            deployment_dir,
+            list(config.reload_command),
+            nginx_test=[config.nginx_command],
+            validation_command=(
+                list(config.validation_command) if config.validation_command is not None else None
+            ),
+        )
         current = deployment_dir / "current"
         active_chain = current / "fullchain.pem"
         active_key = current / "privkey.pem"

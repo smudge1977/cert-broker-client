@@ -1,5 +1,6 @@
 """CSR submission and leaf response checks for cert-broker-core."""
 import json
+import re
 from dataclasses import dataclass, replace
 from importlib.metadata import version
 from pathlib import Path
@@ -19,7 +20,7 @@ from .keys import create_csr
 
 @dataclass(frozen=True)
 class BrokerResponse:
-    request_id: str
+    request_id: str | None
     names: tuple[str, ...]
     fullchain_pem: str
     not_after: str
@@ -156,6 +157,13 @@ def _request_certificate(
         )
         raise BrokerClientError(f"broker request failed: {type(exc).__name__}") from exc
 
+    emit_event(
+        "broker.request.completed",
+        "success",
+        "Broker returned an HTTP response",
+        name=",".join(requested_names),
+        duration_ms=int((time.monotonic() - request_started) * 1000),
+    )
     try:
         payload = response.json()
     except ValueError as exc:
@@ -179,14 +187,20 @@ def _request_certificate(
             duration_ms=int((time.monotonic() - request_started) * 1000),
         )
         raise BrokerClientError("broker response must be a JSON object")
-    request_id = _safe_text(str(payload.get("request_id", "unknown")), 128) or "unknown"
+    raw_request_id = payload.get("request_id")
+    event_request_id = (
+        raw_request_id
+        if isinstance(raw_request_id, str) and re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", raw_request_id)
+        else None
+    )
+    request_id = event_request_id or "unknown"
     if not response.ok:
         emit_event(
             "broker.response.completed",
             "failure",
             "Broker rejected certificate request",
             severity="error",
-            request_id=request_id,
+            request_id=event_request_id,
             name=",".join(requested_names),
             duration_ms=int((time.monotonic() - request_started) * 1000),
             reason=f"http_{response.status_code}",
@@ -196,7 +210,7 @@ def _request_certificate(
         "broker.response.completed",
         "success",
         "Broker returned a certificate response",
-        request_id=request_id,
+        request_id=event_request_id,
         name=",".join(requested_names),
         duration_ms=int((time.monotonic() - request_started) * 1000),
     )
@@ -211,7 +225,7 @@ def _request_certificate(
             "failure",
             "Broker response is missing required certificate fields",
             severity="error",
-            request_id=request_id,
+            request_id=event_request_id,
             name=",".join(requested_names),
             reason=type(exc).__name__,
         )
@@ -223,7 +237,7 @@ def _request_certificate(
             "failure",
             "Broker response DNS names do not match CSR",
             severity="error",
-            request_id=request_id,
+            request_id=event_request_id,
             name=",".join(requested_names),
         )
         raise BrokerClientError(f"broker response {request_id} names do not match CSR")
@@ -232,7 +246,7 @@ def _request_certificate(
         "certificate.validation.started",
         "started",
         "Validating broker-issued certificate",
-        request_id=request_id,
+        request_id=event_request_id,
         name=",".join(requested_names),
     )
     try:
@@ -243,7 +257,7 @@ def _request_certificate(
             "failure",
             "Broker-issued certificate failed validation",
             severity="error",
-            request_id=request_id,
+            request_id=event_request_id,
             name=",".join(requested_names),
             duration_ms=int((time.monotonic() - validation_started) * 1000),
             reason=type(exc).__name__,
@@ -253,11 +267,11 @@ def _request_certificate(
         "certificate.validation.completed",
         "success",
         "Broker-issued certificate passed validation",
-        request_id=request_id,
+        request_id=event_request_id,
         name=",".join(requested_names),
         duration_ms=int((time.monotonic() - validation_started) * 1000),
     )
-    return BrokerResponse(request_id, returned_names, fullchain_pem, not_after)
+    return BrokerResponse(event_request_id, returned_names, fullchain_pem, not_after)
 
 
 def _csr_names(csr: x509.CertificateSigningRequest) -> tuple[str, ...]:

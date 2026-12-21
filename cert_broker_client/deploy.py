@@ -465,6 +465,39 @@ def _deployment_environment(
     return environment
 
 
+def recover_deployment(
+    deployment_dir: Path,
+    reload_command: list[str],
+    *,
+    nginx_test: list[str],
+    validation_command: list[str] | None = None,
+) -> None:
+    lock_path = deployment_dir / ".deploy.lock"
+    with event_step("deployment.recovery_lock.open", "Opening deployment recovery lock"):
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        with event_step("deployment.recovery_lock.acquire", "Acquiring deployment recovery lock"):
+            os.fchmod(lock_fd, 0o600)
+            fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        try:
+            with event_step(
+                "deployment.recovery_cleanup",
+                "Recovering interrupted deployment and cleaning abandoned staging artifacts",
+            ):
+                _recover_deployment_transaction(
+                    deployment_dir,
+                    deployment_dir / "current",
+                    validation_command or nginx_test + ["-t"],
+                    reload_command,
+                )
+                _cleanup_staging_artifacts(deployment_dir)
+        finally:
+            with event_step("deployment.recovery_lock.release", "Releasing deployment recovery lock"):
+                fcntl.flock(lock_fd, fcntl.LOCK_UN)
+    finally:
+        os.close(lock_fd)
+
+
 def _write_transaction(deployment_dir: Path, transaction: dict) -> None:
     transaction_path = deployment_dir / _TRANSACTION_FILE
     if transaction_path.is_symlink():

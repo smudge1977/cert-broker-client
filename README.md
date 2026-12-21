@@ -38,7 +38,7 @@ cert-broker-client request \
   --output ./site.fullchain.pem
 ```
 
-For an existing CSR, use `--csr ./site.csr` instead of `--service-key` and `--name`. Repeat `--name` to request a certificate with multiple DNS names. Add `--rotate-key` to create a new key at `./site.key.pending`; it does not overwrite the active service key.
+For an existing CSR, use `--csr ./site.csr` instead of `--service-key` and `--name`. Repeat `--name` to request a certificate with multiple DNS names; broker support and authorization for the entire name set are tracked in [core #9](https://github.com/smudge1977/cert-broker-core/issues/9). Wildcard names are rejected and broker wildcard support remains separate ([core #10](https://github.com/smudge1977/cert-broker-core/issues/10)). Add `--rotate-key` to create a new key at `./site.key.pending`; it does not overwrite the active service key.
 
 The broker's HTTPS certificate is verified normally. For a private broker HTTPS CA, provide `--server-ca` explicitly. For a private/local CA that issued the service certificate, provide its trust bundle with `--issued-ca`; a complete chain alone does not establish trust. The broker login key is distinct from the service key; neither is sent as the service CSR.
 
@@ -80,7 +80,7 @@ The versioned `current` symlink is the transactional deployment step. Optional `
 
 Commands emit version 1 JSON Lines events to standard error. Each line is a UTF-8 JSON object with a UTC timestamp, severity, event name, outcome, local `run_id`, and a concise message; completion events include duration and exit status, and broker `request_id` is included when available. DNS names are bounded and sanitized; filesystem paths are omitted. Standard output carries human-readable results and usage/error diagnostics. Subprocess output is captured rather than copied into the event stream, and deployment validation/reload commands have a 30-second timeout. Keys, credentials, CSRs, certificates and request bodies are never written to events.
 
-The required fields are `schema_version`, `timestamp`, `severity`, `event`, `outcome`, `run_id` and `message`. `request_id`, `name`, `duration_ms`, `reason` and `exit_status` are optional. Within schema version 1, field meanings remain stable; consumers should ignore unknown fields, and incompatible schema changes increment `schema_version`.
+The required fields are `schema_version`, `timestamp`, `severity`, `event`, `outcome`, `run_id` and `message`. `request_id`, `name`, `duration_ms`, `reason` and `exit_status` are optional. Broker request IDs are included only when present and composed of 1–128 ASCII letters, digits, dots, underscores, colons or hyphens; otherwise they are omitted from events and `request` displays `unknown`. Within schema version 1, field meanings remain stable; consumers should ignore unknown fields, and incompatible schema changes increment `schema_version`.
 
 With systemd, the JSON line is stored as journal `MESSAGE`; the JSON fields are not native indexed journal fields. For example:
 
@@ -101,7 +101,7 @@ cert-broker-client deploy-nginx-pair \
   --deployment-dir /etc/nginx/tls/site
 ```
 
-Configure the server block to use `/etc/nginx/tls/site/current/fullchain.pem` and `/etc/nginx/tls/site/current/privkey.pem`. The command verifies the key matches the leaf certificate, stages both files with restrictive key permissions, switches the `current` symlink atomically, runs `nginx -t`, and reloads nginx. On validation or reload failure, it restores the previous symlink target. A private, durable transaction record lets the next deployment recover an interrupted activation; it restores and reloads the previous pair before proceeding, and leaves the record in place if recovery hooks fail so a later run can retry. If an initial deployment is interrupted before there is a previous pair, recovery removes the uncommitted active link. Previous versions are retained (three by default) for recovery. The legacy `deploy-nginx` command remains available for fullchain-only setups. For containerized nginx, use executable wrappers appropriate for that environment.
+Configure the server block to use `/etc/nginx/tls/site/current/fullchain.pem` and `/etc/nginx/tls/site/current/privkey.pem`. The command verifies the key matches the leaf certificate, stages both files with restrictive key permissions, switches the `current` symlink atomically, runs `nginx -t`, and reloads nginx. On validation or reload failure, it restores the previous symlink target. A private, durable transaction record lets the next deployment or scheduled renewal recover an interrupted activation before the expiry check; it restores and reloads the previous pair when needed, and leaves the record in place if recovery hooks fail so a later run can retry. If an initial deployment is interrupted before there is a previous pair, recovery removes the uncommitted active link. Previous versions are retained (three by default) for recovery. The legacy `deploy-nginx` command remains available for fullchain-only setups. For containerized nginx, use executable wrappers appropriate for that environment.
 
 ## Relationship to Dehydrated
 

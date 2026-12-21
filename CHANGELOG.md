@@ -11,6 +11,7 @@
 - Validate issued certificate chains against system trust or a configured private CA, including DNS identity, validity and TLS-server usage.
 - Atomically switch nginx certificate and private-key pairs through a versioned `current` symlink, with rollback and retention.
 - Emit versioned JSON Lines lifecycle events with run/request correlation and sanitized subprocess handling.
+- Recover interrupted deployments before scheduled renewal decisions and test process interruption, concurrent deployment, nginx reload rollback, and certificate validation failures.
 
 ## 0.1.0 - 2026-12-07
 

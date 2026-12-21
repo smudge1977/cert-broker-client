@@ -1,6 +1,7 @@
 import pytest
 from cryptography import x509
 from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric import ec, rsa
 
 from cert_broker_client.client import BrokerClientError
 from cert_broker_client.keys import create_csr
@@ -71,3 +72,31 @@ def test_create_csr_supports_rsa_and_rejects_malformed_existing_key(tmp_path):
     with pytest.raises(BrokerClientError, match="cannot load"):
         create_csr(malformed_key, ["site.example.com"])
     assert malformed_key.read_text() == "invalid key data"
+
+
+def test_create_csr_includes_all_normalized_names(tmp_path):
+    csr = x509.load_pem_x509_csr(
+        create_csr(tmp_path / "site.key", ["Site.Example.com.", "api.example.com"])
+    )
+    san = csr.extensions.get_extension_for_class(x509.SubjectAlternativeName).value
+    assert san.get_values_for_type(x509.DNSName) == ["site.example.com", "api.example.com"]
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        pytest.param(lambda: rsa.generate_private_key(public_exponent=65537, key_size=1024), id="weak-rsa"),
+        pytest.param(lambda: ec.generate_private_key(ec.SECP521R1()), id="unsupported-curve"),
+    ],
+)
+def test_create_csr_rejects_unsupported_existing_key_without_replacing_it(tmp_path, key):
+    key_path = tmp_path / "site.key"
+    original = key().private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    )
+    key_path.write_bytes(original)
+    with pytest.raises(BrokerClientError, match="service .* key"):
+        create_csr(key_path, ["site.example.com"])
+    assert key_path.read_bytes() == original

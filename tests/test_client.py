@@ -131,6 +131,8 @@ def test_request_can_generate_csr_from_local_service_key(monkeypatch, key, tmp_p
     csr_pem = post.call_args.kwargs["json"]["csr_pem"].encode()
     csr = x509.load_pem_x509_csr(csr_pem)
     assert csr.is_signature_valid
+    assert set(post.call_args.kwargs["json"]) == {"csr_pem"}
+    assert service_key.read_bytes() not in csr_pem
     assert result.request_id == "req-generated"
     assert result.service_key_path == service_key
 
@@ -296,3 +298,72 @@ def test_request_rejects_chain_missing_intermediate(monkeypatch, csr_pem, key, t
             tmp_path / "client.key",
             issued_ca=issued_ca,
         )
+
+
+@pytest.mark.parametrize("kind", ["malformed", "interchanged"])
+def test_request_rejects_malformed_or_interchanged_chain(monkeypatch, csr_pem, key, tmp_path, kind):
+    fullchain, root_pem = certificate_chain(key)
+    leaf, intermediate = fullchain.split("-----END CERTIFICATE-----\n", 1)
+    leaf += "-----END CERTIFICATE-----\n"
+    response = Mock(ok=True, status_code=200)
+    response.json.return_value = {
+        "request_id": "req-bad-chain",
+        "names": ["site.example.com"],
+        "fullchain_pem": "not a certificate" if kind == "malformed" else intermediate + leaf,
+        "not_after": "2027-01-01",
+    }
+    ca = tmp_path / "root.pem"
+    ca.write_text(root_pem)
+    monkeypatch.setattr("cert_broker_client.client.requests.post", Mock(return_value=response))
+    with pytest.raises(BrokerClientError, match="invalid PEM|public key"):
+        request_certificate(
+            "https://broker.example.com/renew", csr_pem, tmp_path / "client.crt",
+            tmp_path / "client.key", issued_ca=ca,
+        )
+
+
+@pytest.mark.parametrize("request_id", [None, "-----BEGIN PRIVATE KEY-----\nsecret"])
+def test_broker_error_without_valid_request_id_does_not_invent_event_correlation(
+    monkeypatch, csr_pem, tmp_path, capsys, request_id
+):
+    response = Mock(ok=False, status_code=503)
+    response.json.return_value = {
+        "request_id": request_id,
+        "error": "secret broker response",
+    }
+    monkeypatch.setattr("cert_broker_client.client.requests.post", Mock(return_value=response))
+    with event_scope("request", "local-run"):
+        with pytest.raises(BrokerClientError):
+            request_certificate(
+                "https://broker.example.com/renew", csr_pem,
+                tmp_path / "client.crt", tmp_path / "client.key",
+            )
+    output = capsys.readouterr().err
+    records = [json.loads(line) for line in output.splitlines()]
+    assert all(record["run_id"] == "local-run" for record in records)
+    assert all("request_id" not in record for record in records)
+    assert "secret broker response" not in output
+    assert "PRIVATE KEY" not in output
+
+
+def test_success_without_request_id_omits_it_from_response_and_events(
+    monkeypatch, csr_pem, key, tmp_path, capsys
+):
+    chain = cert_pem(key)
+    ca = tmp_path / "ca.pem"
+    ca.write_text(chain)
+    response = Mock(ok=True, status_code=200)
+    response.json.return_value = {
+        "names": ["site.example.com"],
+        "fullchain_pem": chain,
+        "not_after": "2027-01-01",
+    }
+    monkeypatch.setattr("cert_broker_client.client.requests.post", Mock(return_value=response))
+    with event_scope("request", "local-run"):
+        result = request_certificate(
+            "https://broker.example.com/renew", csr_pem,
+            tmp_path / "client.crt", tmp_path / "client.key", issued_ca=ca,
+        )
+    records = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
+    assert result.request_id is None
+    assert all("request_id" not in record for record in records)
