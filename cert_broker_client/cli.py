@@ -87,6 +87,10 @@ def main(argv: list[str] | None = None) -> int:
     renew.add_argument("--key-type", choices=("ec", "rsa"), default="ec")
     renew.add_argument("--deployment-dir", type=Path)
     renew.add_argument("--nginx-command", default="nginx")
+    renew.add_argument(
+        "--validation-command",
+        help="shell-free command line for deployment validation; defaults to nginx -t",
+    )
     renew.add_argument("--reload-command", default="nginx -s reload")
     renew.add_argument("--force", action="store_true", help="renew even if the active certificate is not due")
     renew.add_argument("--rotate-key", action="store_true", help="stage a new local service key for this renewal")
@@ -169,6 +173,7 @@ def _renewal_config_from_args(args) -> RenewalConfig:
         configured_options = (
             args.broker_url, args.client_cert, args.client_key, args.server_ca,
             args.issued_ca, args.service_key, args.name, args.deployment_dir,
+            args.validation_command,
         )
         if any(value is not None for value in configured_options):
             raise BrokerClientError("--config cannot be combined with per-certificate configuration options")
@@ -188,6 +193,15 @@ def _renewal_config_from_args(args) -> RenewalConfig:
     reload_command = tuple(shlex.split(args.reload_command))
     if not reload_command:
         raise BrokerClientError("--reload-command must not be empty")
+    validation_command = (
+        tuple(shlex.split(args.validation_command))
+        if args.validation_command is not None
+        else None
+    )
+    if args.validation_command is not None and (
+        not validation_command or not validation_command[0]
+    ):
+        raise BrokerClientError("--validation-command must not be empty")
     return RenewalConfig(
         broker_url=args.broker_url,
         client_cert=args.client_cert,
@@ -205,6 +219,7 @@ def _renewal_config_from_args(args) -> RenewalConfig:
         issued_ca=args.issued_ca,
         timeout=args.timeout,
         nginx_command=args.nginx_command,
+        validation_command=validation_command,
         reload_command=reload_command,
     )
 

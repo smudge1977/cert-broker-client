@@ -54,6 +54,8 @@ client_key = "/etc/cert-broker-client/broker.key"
 renew_before_days = 30
 nginx_command = "nginx"
 reload_command = ["nginx", "-s", "reload"]
+# Optional shell-free argv hook; defaults to [nginx_command, "-t"].
+validation_command = ["nginx", "-t"]
 # Set this for a private/local issuer; public chains use the system trust store.
 issued_ca = "/etc/cert-broker-client/issuer-ca.pem"
 
@@ -72,9 +74,11 @@ Paths in the manifest may be absolute or relative to the TOML file. Run `cert-br
 
 The manifest's `service_key` is used to bootstrap a certificate and to stage an explicitly requested rotation. Once deployed, routine renewals reuse the active key under `deployment_dir/current/privkey.pem`. Protect the bootstrap and deployment directories, keep secure backups of service keys, and do not manually replace a key without issuing and activating its matching certificate. The `client_key` is the separate broker mTLS login credential; rotate it out of band, updating the configured certificate/key together. The client does not renew or rotate broker login credentials.
 
+The versioned `current` symlink is the transactional deployment step. Optional `validation_command` and `reload_command` settings are argument arrays run in that order after activation; commands are executed directly without a shell, inherit the process environment, and each has a 30-second timeout. If validation or reload fails, the previous `current` target is restored. Hooks receive `CERT_BROKER_DEPLOYMENT_DIR`, `CERT_BROKER_CURRENT_DIR`, `CERT_BROKER_FULLCHAIN`, `CERT_BROKER_PRIVATE_KEY`, `CERT_BROKER_NAME` and `CERT_BROKER_REQUEST_ID`; unset correlation values are empty strings. Configure wrappers using executable paths and separate arguments rather than shell command strings. Without `validation_command`, the existing `nginx_command -t` behavior remains.
+
 ## Lifecycle events
 
-Commands emit version 1 JSON Lines events to standard error. Each line is a UTF-8 JSON object with a UTC timestamp, severity, event name, outcome, local `run_id`, and a concise message; completion events include duration and exit status, and broker `request_id` is included when available. DNS names are bounded and sanitized; filesystem paths are omitted. Standard output carries human-readable results and usage/error diagnostics. Subprocess output is captured rather than copied into the event stream, and nginx commands have a 30-second timeout. Keys, credentials, CSRs, certificates and request bodies are never written to events.
+Commands emit version 1 JSON Lines events to standard error. Each line is a UTF-8 JSON object with a UTC timestamp, severity, event name, outcome, local `run_id`, and a concise message; completion events include duration and exit status, and broker `request_id` is included when available. DNS names are bounded and sanitized; filesystem paths are omitted. Standard output carries human-readable results and usage/error diagnostics. Subprocess output is captured rather than copied into the event stream, and deployment validation/reload commands have a 30-second timeout. Keys, credentials, CSRs, certificates and request bodies are never written to events.
 
 The required fields are `schema_version`, `timestamp`, `severity`, `event`, `outcome`, `run_id` and `message`. `request_id`, `name`, `duration_ms`, `reason` and `exit_status` are optional. Within schema version 1, field meanings remain stable; consumers should ignore unknown fields, and incompatible schema changes increment `schema_version`.
 
@@ -97,7 +101,7 @@ cert-broker-client deploy-nginx-pair \
   --deployment-dir /etc/nginx/tls/site
 ```
 
-Configure the server block to use `/etc/nginx/tls/site/current/fullchain.pem` and `/etc/nginx/tls/site/current/privkey.pem`. The command verifies the key matches the leaf certificate, stages both files with restrictive key permissions, switches the `current` symlink atomically, runs `nginx -t`, and reloads nginx. On validation or reload failure, it restores the previous symlink target. Previous versions are retained (three by default) for recovery. The legacy `deploy-nginx` command remains available for fullchain-only setups. For containerized nginx, use executable wrappers appropriate for that environment.
+Configure the server block to use `/etc/nginx/tls/site/current/fullchain.pem` and `/etc/nginx/tls/site/current/privkey.pem`. The command verifies the key matches the leaf certificate, stages both files with restrictive key permissions, switches the `current` symlink atomically, runs `nginx -t`, and reloads nginx. On validation or reload failure, it restores the previous symlink target. A private, durable transaction record lets the next deployment recover an interrupted activation; it restores and reloads the previous pair before proceeding, and leaves the record in place if recovery hooks fail so a later run can retry. If an initial deployment is interrupted before there is a previous pair, recovery removes the uncommitted active link. Previous versions are retained (three by default) for recovery. The legacy `deploy-nginx` command remains available for fullchain-only setups. For containerized nginx, use executable wrappers appropriate for that environment.
 
 ## Relationship to Dehydrated
 
@@ -118,5 +122,7 @@ The intended direction is a tested standalone lifecycle manager, not a fork or a
 python -m pip install -e '.[dev]'
 pytest -q
 ```
+
+The test suite includes a real-nginx TLS serving/reload integration test. Install nginx to run it; otherwise pytest skips that test. CI installs nginx and runs the integration test.
 
 Licensed under Apache-2.0. See [SECURITY.md](SECURITY.md) and [CHANGELOG.md](CHANGELOG.md).

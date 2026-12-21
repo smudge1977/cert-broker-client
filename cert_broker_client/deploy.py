@@ -1,8 +1,10 @@
 """nginx certificate installation, validation and reload helper."""
 import argparse
 import fcntl
+import json
 import os
 import shutil
+import stat
 import subprocess
 import tempfile
 import time
@@ -17,6 +19,9 @@ from .events import emit_event, event_step
 
 class DeploymentError(RuntimeError):
     pass
+
+
+_TRANSACTION_FILE = ".deployment-transaction.json"
 
 
 def deploy_nginx(
@@ -67,12 +72,19 @@ def deploy_nginx_pair(
     reload_command: list[str],
     *,
     nginx_test: list[str] | None = None,
+    validation_command: list[str] | None = None,
     retain_versions: int = 3,
     request_id: str | None = None,
     name: str | None = None,
 ) -> None:
     if retain_versions < 1:
         raise DeploymentError("at least one deployment version must be retained")
+    if validation_command is not None and (
+        not validation_command or any(not part for part in validation_command)
+    ):
+        raise DeploymentError("validation command must be a non-empty argument vector")
+    if not reload_command or any(not part for part in reload_command):
+        raise DeploymentError("reload command must be a non-empty argument vector")
     emit_event(
         "deployment.pair_validation.started",
         "started",
@@ -126,6 +138,9 @@ def deploy_nginx_pair(
     temporary_link: Path | None = None
     activated = False
     locked = False
+    hook_environment = _deployment_environment(deployment_dir, current, name, request_id)
+    validation_argv = validation_command or (nginx_test or reload_command[:1]) + ["-t"]
+    transaction_written = False
     try:
         try:
             os.fchmod(lock_fd, 0o600)
@@ -153,7 +168,16 @@ def deploy_nginx_pair(
             duration_ms=int((time.monotonic() - lock_started) * 1000),
             exit_status=0,
         )
-        with event_step("deployment.recovery_cleanup", "Removing abandoned staging artifacts"):
+        with event_step(
+            "deployment.recovery_cleanup",
+            "Recovering interrupted deployment and cleaning abandoned staging artifacts",
+        ):
+            _recover_deployment_transaction(
+                deployment_dir,
+                current,
+                validation_argv,
+                reload_command,
+            )
             _cleanup_staging_artifacts(deployment_dir)
         old_target = _current_target(current, deployment_dir)
         if old_target:
@@ -190,6 +214,16 @@ def deploy_nginx_pair(
                 exit_status=0,
             )
 
+            transaction = {
+                "version": 1,
+                "phase": "prepared",
+                "old_target": old_target,
+                "candidate": version_dir.name,
+                "request_id": request_id,
+                "name": name,
+            }
+            _write_transaction(deployment_dir, transaction)
+            transaction_written = True
             emit_event(
                 "deployment.activation.started",
                 "started",
@@ -202,6 +236,8 @@ def deploy_nginx_pair(
             os.replace(temporary_link, current)
             activated = True
             _sync_directory(deployment_dir)
+            transaction["phase"] = "activated"
+            _write_transaction(deployment_dir, transaction)
             emit_event(
                 "deployment.activation.completed",
                 "success",
@@ -212,11 +248,12 @@ def deploy_nginx_pair(
             )
             activation_completed = True
             _run(
-                (nginx_test or reload_command[:1]) + ["-t"],
-                "nginx configuration validation failed",
+                validation_argv,
+                "deployment validation failed",
                 event_name="nginx.configuration_test",
                 request_id=request_id,
                 name=name,
+                env=hook_environment,
             )
             _run(
                 reload_command,
@@ -224,11 +261,22 @@ def deploy_nginx_pair(
                 event_name="nginx.reload",
                 request_id=request_id,
                 name=name,
+                env=hook_environment,
             )
+            transaction["phase"] = "committed"
+            _write_transaction(deployment_dir, transaction)
+            _remove_transaction(deployment_dir)
+            transaction_written = False
         except Exception as exc:
             rollback_log_error = None
             try:
                 if activated:
+                    transaction["phase"] = "rollback_pending"
+                    transaction_error = None
+                    try:
+                        _write_transaction(deployment_dir, transaction)
+                    except (OSError, DeploymentError) as state_error:
+                        transaction_error = state_error
                     try:
                         emit_event(
                             "deployment.rollback.started",
@@ -240,11 +288,56 @@ def deploy_nginx_pair(
                     except OSError as log_exc:
                         rollback_log_error = log_exc
                     _restore_current(current, old_target, deployment_dir)
+                    if old_target:
+                        rollback_environment = _deployment_environment(
+                            deployment_dir, current, name, request_id
+                        )
+                        _run(
+                            validation_argv,
+                            "previous deployment validation failed",
+                            event_name="deployment.rollback_validation",
+                            request_id=request_id,
+                            name=name,
+                            env=rollback_environment,
+                        )
+                        _run(
+                            reload_command,
+                            "previous deployment reload failed",
+                            event_name="deployment.rollback_reload",
+                            request_id=request_id,
+                            name=name,
+                            env=rollback_environment,
+                        )
+                    try:
+                        _remove_transaction(deployment_dir)
+                        transaction_written = False
+                        transaction_error = None
+                    except (OSError, DeploymentError) as state_error:
+                        transaction_error = transaction_error or state_error
+                    if transaction_error is not None:
+                        raise DeploymentError(
+                            "previous pair was restored but transaction recovery state remains"
+                        ) from transaction_error
+                elif transaction_written:
+                    _remove_transaction(deployment_dir)
+                    transaction_written = False
             except OSError as rollback_exc:
                 emit_event(
                     "deployment.rollback.completed",
                     "failure",
                     "Restoring previous certificate pair failed",
+                    severity="error",
+                    request_id=request_id,
+                    name=name,
+                    reason=type(rollback_exc).__name__,
+                    exit_status=1,
+                )
+                raise DeploymentError(f"deployment failed and restoring the previous certificate pair failed: {rollback_exc}") from exc
+            except DeploymentError as rollback_exc:
+                emit_event(
+                    "deployment.rollback.completed",
+                    "failure",
+                    "Restoring the previous certificate pair failed",
                     severity="error",
                     request_id=request_id,
                     name=name,
@@ -287,7 +380,7 @@ def deploy_nginx_pair(
                     reason=type(exc).__name__,
                     exit_status=1,
                 )
-            if version_dir.exists():
+            if version_dir.exists() and not transaction_written:
                 try:
                     shutil.rmtree(version_dir)
                 except OSError as cleanup_exc:
@@ -352,6 +445,187 @@ def deploy_nginx_pair(
             os.close(lock_fd)
 
 
+def _deployment_environment(
+    deployment_dir: Path,
+    current: Path,
+    name: str | None,
+    request_id: str | None,
+) -> dict[str, str]:
+    environment = os.environ.copy()
+    environment.update(
+        {
+            "CERT_BROKER_DEPLOYMENT_DIR": str(deployment_dir.resolve()),
+            "CERT_BROKER_CURRENT_DIR": str(current),
+            "CERT_BROKER_FULLCHAIN": str(current / "fullchain.pem"),
+            "CERT_BROKER_PRIVATE_KEY": str(current / "privkey.pem"),
+            "CERT_BROKER_NAME": name or "",
+            "CERT_BROKER_REQUEST_ID": request_id or "",
+        }
+    )
+    return environment
+
+
+def _write_transaction(deployment_dir: Path, transaction: dict) -> None:
+    transaction_path = deployment_dir / _TRANSACTION_FILE
+    if transaction_path.is_symlink():
+        raise DeploymentError("deployment transaction path must not be a symbolic link")
+    temporary_path: Path | None = None
+    try:
+        fd, filename = tempfile.mkstemp(prefix=".transaction-", dir=deployment_dir)
+        temporary_path = Path(filename)
+        payload = json.dumps(transaction, separators=(",", ":"), ensure_ascii=True).encode()
+        with os.fdopen(fd, "wb") as transaction_file:
+            os.fchmod(transaction_file.fileno(), 0o600)
+            transaction_file.write(payload)
+            transaction_file.flush()
+            os.fsync(transaction_file.fileno())
+        os.replace(temporary_path, transaction_path)
+        _sync_directory(deployment_dir)
+    except OSError as exc:
+        raise DeploymentError("cannot persist deployment transaction state") from exc
+    finally:
+        if temporary_path is not None:
+            temporary_path.unlink(missing_ok=True)
+
+
+def _read_transaction(deployment_dir: Path) -> dict | None:
+    transaction_path = deployment_dir / _TRANSACTION_FILE
+    try:
+        metadata = transaction_path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(metadata.st_mode):
+        raise DeploymentError("deployment transaction state must be a regular file")
+    if stat.S_IMODE(metadata.st_mode) & 0o077:
+        raise DeploymentError("deployment transaction state permissions must be 0600")
+    try:
+        fd = os.open(transaction_path, os.O_RDONLY | os.O_NOFOLLOW)
+        with os.fdopen(fd, "r", encoding="utf-8") as transaction_file:
+            transaction = json.load(transaction_file)
+    except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+        raise DeploymentError("deployment transaction state is unreadable or malformed") from exc
+    if (
+        not isinstance(transaction, dict)
+        or type(transaction.get("version")) is not int
+        or transaction.get("version") != 1
+    ):
+        raise DeploymentError("deployment transaction state has an unsupported format")
+    if set(transaction) != {
+        "version", "phase", "old_target", "candidate", "request_id", "name"
+    }:
+        raise DeploymentError("deployment transaction state has an invalid shape")
+    if transaction.get("phase") not in {"prepared", "activated", "rollback_pending", "committed"}:
+        raise DeploymentError("deployment transaction state has an invalid phase")
+    _validate_version_name(transaction.get("candidate"))
+    old_target = transaction.get("old_target")
+    if old_target is not None:
+        _validate_version_name(old_target)
+        old_path = deployment_dir / old_target
+        if old_path.is_symlink() or not old_path.is_dir():
+            raise DeploymentError("deployment transaction references an invalid previous version")
+    candidate_path = deployment_dir / transaction["candidate"]
+    if candidate_path.is_symlink() or (
+        candidate_path.exists() and not candidate_path.is_dir()
+    ):
+        raise DeploymentError("deployment transaction references an invalid candidate version")
+    for field in ("request_id", "name"):
+        if transaction.get(field) is not None and not isinstance(transaction[field], str):
+            raise DeploymentError("deployment transaction state has invalid correlation data")
+    return transaction
+
+
+def _validate_version_name(value: object) -> None:
+    if (
+        not isinstance(value, str)
+        or not value.startswith("version-")
+        or value in {"version-", "version-.", "version-.."}
+        or Path(value).name != value
+    ):
+        raise DeploymentError("deployment transaction contains an unsafe version path")
+
+
+def _remove_transaction(deployment_dir: Path) -> None:
+    transaction_path = deployment_dir / _TRANSACTION_FILE
+    try:
+        metadata = transaction_path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISREG(metadata.st_mode):
+        raise DeploymentError("deployment transaction state must be a regular file")
+    transaction_path.unlink()
+    _sync_directory(deployment_dir)
+
+
+def _remove_version(deployment_dir: Path, version_name: str) -> None:
+    _validate_version_name(version_name)
+    version_path = deployment_dir / version_name
+    if version_path.is_symlink():
+        raise DeploymentError("deployment version path must not be a symbolic link")
+    if version_path.exists():
+        if not version_path.is_dir():
+            raise DeploymentError("deployment version path is not a directory")
+        shutil.rmtree(version_path)
+
+
+def _recover_deployment_transaction(
+    deployment_dir: Path,
+    current: Path,
+    validation_command: list[str],
+    reload_command: list[str],
+) -> None:
+    transaction = _read_transaction(deployment_dir)
+    if transaction is None:
+        return
+    request_id = transaction.get("request_id")
+    name = transaction.get("name")
+    with event_step(
+        "deployment.recovery",
+        "Recovering interrupted certificate deployment",
+        request_id=request_id,
+        name=name,
+    ):
+        phase = transaction["phase"]
+        old_target = transaction["old_target"]
+        candidate = transaction["candidate"]
+        active_target = _current_target(current, deployment_dir)
+        if phase == "committed":
+            if active_target != candidate:
+                raise DeploymentError("committed deployment does not match the active version")
+            _remove_transaction(deployment_dir)
+            return
+        if active_target not in {old_target, candidate}:
+            raise DeploymentError("active deployment does not match interrupted transaction state")
+        if phase == "prepared" and active_target == old_target:
+            _remove_version(deployment_dir, candidate)
+            _remove_transaction(deployment_dir)
+            return
+        if active_target == candidate:
+            transaction["phase"] = "rollback_pending"
+            _write_transaction(deployment_dir, transaction)
+            _restore_current(current, old_target, deployment_dir)
+        if phase != "prepared" and old_target is not None:
+            _validate_key_pair(current / "fullchain.pem", current / "privkey.pem")
+            environment = _deployment_environment(deployment_dir, current, name, request_id)
+            _run(
+                validation_command,
+                "previous deployment validation failed",
+                event_name="deployment.recovery_validation",
+                request_id=request_id,
+                name=name,
+                env=environment,
+            )
+            _run(
+                reload_command,
+                "previous deployment reload failed",
+                event_name="deployment.recovery_reload",
+                request_id=request_id,
+                name=name,
+                env=environment,
+            )
+        _remove_version(deployment_dir, candidate)
+        _remove_transaction(deployment_dir)
+
+
 def _cleanup_staging_artifacts(deployment_dir: Path) -> None:
     for path in deployment_dir.iterdir():
         if path.name.startswith(".staging-") and path.is_dir() and not path.is_symlink():
@@ -388,7 +662,8 @@ def _current_target(current: Path, deployment_dir: Path) -> str | None:
     target = Path(os.readlink(current))
     if target.is_absolute() or target.parent != Path(".") or not target.name.startswith("version-"):
         raise DeploymentError(f"current deployment symlink points outside the managed directory: {current}")
-    if not (deployment_dir / target).is_dir():
+    target_path = deployment_dir / target
+    if target_path.is_symlink() or not target_path.is_dir():
         raise DeploymentError(f"current deployment symlink target does not exist: {current}")
     return target.name
 
@@ -444,11 +719,12 @@ def _run(
     event_name: str = "nginx.operation",
     request_id: str | None = None,
     name: str | None = None,
+    env: dict[str, str] | None = None,
 ) -> None:
     started = time.monotonic()
     emit_event(event_name + ".started", "started", message, request_id=request_id, name=name)
     try:
-        subprocess.run(command, check=True, capture_output=True, text=True, timeout=30)
+        subprocess.run(command, check=True, capture_output=True, text=True, timeout=30, env=env)
     except (OSError, subprocess.CalledProcessError, subprocess.TimeoutExpired) as exc:
         emit_event(
             event_name + ".completed",
