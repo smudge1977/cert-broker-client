@@ -54,3 +54,32 @@ def test_load_config_rejects_unknown_fields(tmp_path):
 
     with pytest.raises(BrokerClientError, match="unknown configuration field"):
         load_config(config_path)
+
+
+def test_load_config_accepts_argv_validation_hook(tmp_path):
+    config_path = tmp_path / "client.toml"
+    _write_config(
+        config_path,
+        '[[certificates]]\nname = "site.example.com"\nservice_key = "site.key"\n'
+        'deployment_dir = "site"\n',
+        'validation_command = ["/usr/local/bin/check-config", "--strict"]\n'
+        'reload_command = ["/usr/local/bin/reload-service"]',
+    )
+
+    config = load_config(config_path)
+
+    assert config.validation_command == ("/usr/local/bin/check-config", "--strict")
+    assert config.reload_command == ("/usr/local/bin/reload-service",)
+
+
+def test_load_config_rejects_invalid_validation_hook(tmp_path):
+    config_path = tmp_path / "client.toml"
+    _write_config(
+        config_path,
+        '[[certificates]]\nname = "site.example.com"\nservice_key = "site.key"\n'
+        'deployment_dir = "site"\n',
+        'validation_command = "sh -c \\"unsafe\\""',
+    )
+
+    with pytest.raises(BrokerClientError, match="validation_command"):
+        load_config(config_path)

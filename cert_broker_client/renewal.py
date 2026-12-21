@@ -150,6 +150,9 @@ def _renew_one(
                 deployment_dir,
                 list(config.reload_command),
                 nginx_test=[config.nginx_command],
+                validation_command=(
+                    list(config.validation_command) if config.validation_command is not None else None
+                ),
                 request_id=response.request_id,
                 name=certificate.name,
             )

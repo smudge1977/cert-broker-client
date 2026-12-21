@@ -27,6 +27,7 @@ class RenewalConfig:
     issued_ca: Path | None = None
     timeout: float = 300
     nginx_command: str = "nginx"
+    validation_command: tuple[str, ...] | None = None
     reload_command: tuple[str, ...] = ("nginx", "-s", "reload")
 
 
@@ -37,7 +38,8 @@ def load_config(path: Path) -> RenewalConfig:
         raise BrokerClientError(f"cannot read renewal configuration: {path}") from exc
     allowed = {
         "version", "broker_url", "client_cert", "client_key", "server_ca", "issued_ca",
-        "timeout", "renew_before_days", "nginx_command", "reload_command", "certificates",
+        "timeout", "renew_before_days", "nginx_command", "validation_command",
+        "reload_command", "certificates",
     }
     _reject_unknown(raw, allowed, "configuration")
     if raw.get("version") != 1:
@@ -56,6 +58,13 @@ def load_config(path: Path) -> RenewalConfig:
     nginx_command = raw.get("nginx_command", "nginx")
     if not isinstance(nginx_command, str) or not nginx_command:
         raise BrokerClientError("nginx_command must be a non-empty string")
+    validation_command = raw.get("validation_command")
+    if validation_command is not None and (
+        not isinstance(validation_command, list)
+        or not validation_command
+        or any(not isinstance(part, str) or not part for part in validation_command)
+    ):
+        raise BrokerClientError("validation_command must be a non-empty array of strings")
     reload_command = raw.get("reload_command", ["nginx", "-s", "reload"])
     if not isinstance(reload_command, list) or not reload_command or any(
         not isinstance(part, str) or not part for part in reload_command
@@ -100,6 +109,7 @@ def load_config(path: Path) -> RenewalConfig:
         issued_ca=issued_ca,
         timeout=float(timeout),
         nginx_command=nginx_command,
+        validation_command=tuple(validation_command) if validation_command is not None else None,
         reload_command=tuple(reload_command),
     )
 

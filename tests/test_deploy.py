@@ -5,7 +5,13 @@ import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
 
-from cert_broker_client.deploy import DeploymentError, deploy_nginx, deploy_nginx_pair
+from cert_broker_client.deploy import (
+    DeploymentError,
+    _recover_deployment_transaction,
+    _write_transaction,
+    deploy_nginx,
+    deploy_nginx_pair,
+)
 from tests.conftest import cert_pem
 
 
@@ -98,6 +104,42 @@ def test_deploy_nginx_pair_atomically_switches_certificate_and_key(monkeypatch, 
     assert not stale_link.is_symlink()
 
 
+def test_deploy_nginx_pair_runs_generic_argv_hooks_with_deployment_context(
+    monkeypatch, key, tmp_path
+):
+    fullchain, service_key = _write_pair(tmp_path / "source", key)
+    deployment_dir = tmp_path / "site"
+    calls = []
+
+    def run(command, check, **kwargs):
+        calls.append((command, kwargs))
+
+    monkeypatch.setattr("cert_broker_client.deploy.subprocess.run", run)
+    deploy_nginx_pair(
+        fullchain,
+        service_key,
+        deployment_dir,
+        ["/usr/local/bin/reload-service", "--safe"],
+        validation_command=["/usr/local/bin/validate-service", "--strict"],
+        request_id="req-hook",
+        name="site.example.com",
+    )
+
+    assert [command for command, _ in calls] == [
+        ["/usr/local/bin/validate-service", "--strict"],
+        ["/usr/local/bin/reload-service", "--safe"],
+    ]
+    for _, kwargs in calls:
+        environment = kwargs["env"]
+        assert environment["CERT_BROKER_DEPLOYMENT_DIR"] == str(deployment_dir.resolve())
+        assert environment["CERT_BROKER_CURRENT_DIR"] == str(deployment_dir / "current")
+        assert environment["CERT_BROKER_FULLCHAIN"] == str(deployment_dir / "current" / "fullchain.pem")
+        assert environment["CERT_BROKER_PRIVATE_KEY"] == str(deployment_dir / "current" / "privkey.pem")
+        assert environment["CERT_BROKER_NAME"] == "site.example.com"
+        assert environment["CERT_BROKER_REQUEST_ID"] == "req-hook"
+    assert (deployment_dir / "current" / "fullchain.pem").read_text() == fullchain.read_text()
+
+
 @pytest.mark.parametrize("failing_command", [("nginx", "-t"), ("nginx", "-s", "reload")])
 def test_deploy_nginx_pair_restores_previous_version(monkeypatch, key, tmp_path, failing_command):
     old_fullchain, old_key = _write_pair(tmp_path / "old", key)
@@ -127,6 +169,182 @@ def test_deploy_nginx_pair_restores_previous_version(monkeypatch, key, tmp_path,
     assert current.readlink() == old_target
     assert (current / "fullchain.pem").read_text() == old_fullchain.read_text()
     assert (current / "privkey.pem").read_bytes() == old_key.read_bytes()
+
+
+def test_generic_validation_failure_restores_previous_version(monkeypatch, key, tmp_path):
+    old_fullchain, old_key = _write_pair(tmp_path / "old-generic", key)
+    new_key = ec.generate_private_key(ec.SECP256R1())
+    new_fullchain, new_key_path = _write_pair(tmp_path / "new-generic", new_key)
+    deployment_dir = tmp_path / "site"
+    monkeypatch.setattr("cert_broker_client.deploy.subprocess.run", lambda *args, **kwargs: None)
+    deploy_nginx_pair(old_fullchain, old_key, deployment_dir, ["reload-service"])
+    old_target = (deployment_dir / "current").readlink()
+
+    def fail_validation(command, check, **kwargs):
+        if command == ["validate-service", "--strict"]:
+            raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr("cert_broker_client.deploy.subprocess.run", fail_validation)
+    with pytest.raises(DeploymentError, match="deployment validation failed"):
+        deploy_nginx_pair(
+            new_fullchain,
+            new_key_path,
+            deployment_dir,
+            ["reload-service"],
+            validation_command=["validate-service", "--strict"],
+        )
+
+    current = deployment_dir / "current"
+    assert current.readlink() == old_target
+    assert (current / "fullchain.pem").read_text() == old_fullchain.read_text()
+    assert (current / "privkey.pem").read_bytes() == old_key.read_bytes()
+
+
+def test_recovery_restores_previous_pair_and_reloads_after_interrupted_activation(
+    monkeypatch, key, tmp_path
+):
+    deployment_dir = tmp_path / "site"
+    deployment_dir.mkdir()
+    old_dir = deployment_dir / "version-old"
+    candidate_dir = deployment_dir / "version-interrupted"
+    old_fullchain, old_key = _write_pair(old_dir, key)
+    candidate_key = ec.generate_private_key(ec.SECP256R1())
+    candidate_fullchain, candidate_key_path = _write_pair(
+        tmp_path / "candidate-source", candidate_key
+    )
+    candidate_dir.mkdir()
+    (candidate_dir / "fullchain.pem").write_bytes(candidate_fullchain.read_bytes())
+    (candidate_dir / "privkey.pem").write_bytes(candidate_key_path.read_bytes())
+    (candidate_dir / "privkey.pem").chmod(0o600)
+    current = deployment_dir / "current"
+    current.symlink_to(candidate_dir.name)
+    _write_transaction(
+        deployment_dir,
+        {
+            "version": 1,
+            "phase": "activated",
+            "old_target": old_dir.name,
+            "candidate": candidate_dir.name,
+            "request_id": "req-interrupted",
+            "name": "site.example.com",
+        },
+    )
+    calls = []
+
+    def run(command, check, **kwargs):
+        calls.append((command, kwargs["env"]))
+
+    monkeypatch.setattr("cert_broker_client.deploy.subprocess.run", run)
+    _recover_deployment_transaction(
+        deployment_dir,
+        current,
+        ["validate-old"],
+        ["reload-old"],
+    )
+
+    assert current.readlink() == Path(old_dir.name)
+    assert (current / "fullchain.pem").read_bytes() == old_fullchain.read_bytes()
+    assert (current / "privkey.pem").read_bytes() == old_key.read_bytes()
+    assert [command for command, _ in calls] == [["validate-old"], ["reload-old"]]
+    assert all(env["CERT_BROKER_REQUEST_ID"] == "req-interrupted" for _, env in calls)
+    assert not candidate_dir.exists()
+    assert not (deployment_dir / ".deployment-transaction.json").exists()
+
+
+def test_recovery_discards_prepared_candidate_without_touching_active_pair(tmp_path):
+    deployment_dir = tmp_path / "site"
+    old_dir = deployment_dir / "version-old"
+    old_dir.mkdir(parents=True)
+    (old_dir / "fullchain.pem").write_text("old")
+    (old_dir / "privkey.pem").write_text("old key")
+    candidate_dir = deployment_dir / "version-prepared"
+    candidate_dir.mkdir()
+    current = deployment_dir / "current"
+    current.symlink_to(old_dir.name)
+    _write_transaction(
+        deployment_dir,
+        {
+            "version": 1,
+            "phase": "prepared",
+            "old_target": old_dir.name,
+            "candidate": candidate_dir.name,
+            "request_id": None,
+            "name": None,
+        },
+    )
+
+    _recover_deployment_transaction(
+        deployment_dir,
+        current,
+        ["validate"],
+        ["reload"],
+    )
+
+    assert current.readlink() == Path(old_dir.name)
+    assert not candidate_dir.exists()
+    assert not (deployment_dir / ".deployment-transaction.json").exists()
+
+
+def test_recovery_retries_when_reloading_restored_pair_fails(
+    monkeypatch, key, tmp_path
+):
+    deployment_dir = tmp_path / "site"
+    deployment_dir.mkdir()
+    old_dir = deployment_dir / "version-old"
+    candidate_dir = deployment_dir / "version-interrupted"
+    _write_pair(old_dir, key)
+    candidate_key = ec.generate_private_key(ec.SECP256R1())
+    _write_pair(candidate_dir, candidate_key)
+    current = deployment_dir / "current"
+    current.symlink_to(candidate_dir.name)
+    _write_transaction(
+        deployment_dir,
+        {
+            "version": 1,
+            "phase": "activated",
+            "old_target": old_dir.name,
+            "candidate": candidate_dir.name,
+            "request_id": None,
+            "name": "site.example.com",
+        },
+    )
+
+    def fail_reload(command, check, **kwargs):
+        if command == ["reload"]:
+            raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr("cert_broker_client.deploy.subprocess.run", fail_reload)
+    with pytest.raises(DeploymentError, match="previous deployment reload failed"):
+        _recover_deployment_transaction(deployment_dir, current, ["validate"], ["reload"])
+
+    assert current.readlink() == Path(old_dir.name)
+    assert (deployment_dir / ".deployment-transaction.json").exists()
+
+    monkeypatch.setattr("cert_broker_client.deploy.subprocess.run", lambda *args, **kwargs: None)
+    _recover_deployment_transaction(deployment_dir, current, ["validate"], ["reload"])
+    assert not (deployment_dir / ".deployment-transaction.json").exists()
+    assert not candidate_dir.exists()
+
+
+def test_recovery_rejects_transaction_paths_outside_deployment_dir(tmp_path):
+    deployment_dir = tmp_path / "site"
+    deployment_dir.mkdir()
+    transaction_path = deployment_dir / ".deployment-transaction.json"
+    transaction_path.write_text(
+        '{"version":1,"phase":"prepared","old_target":null,'
+        '"candidate":"../outside","request_id":null,"name":null}'
+    )
+    transaction_path.chmod(0o600)
+
+    with pytest.raises(DeploymentError, match="unsafe version path"):
+        _recover_deployment_transaction(
+            deployment_dir,
+            deployment_dir / "current",
+            ["validate"],
+            ["reload"],
+        )
+
+    assert transaction_path.exists()
 
 
 def test_deploy_nginx_pair_rejects_mismatched_key_before_activation(key, tmp_path):

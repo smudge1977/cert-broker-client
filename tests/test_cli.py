@@ -51,3 +51,20 @@ def test_renew_configuration_failure_has_failure_event_and_nonzero_status(capsys
     assert events[-1]["event"] == "cli.operation.completed"
     assert events[-1]["outcome"] == "failure"
     assert events[-1]["exit_status"] == 1
+
+
+def test_renew_rejects_cli_validation_hook_with_manifest(capsys):
+    status = main(
+        [
+            "renew",
+            "--config",
+            "client.toml",
+            "--validation-command",
+            "validate-service --strict",
+        ]
+    )
+
+    captured = capsys.readouterr()
+    assert status == 1
+    assert "--config cannot be combined" in captured.out
+    assert json.loads(captured.err.splitlines()[-1])["outcome"] == "failure"
