@@ -140,7 +140,7 @@ def main(argv: list[str] | None = None) -> int:
                         key_type=args.key_type,
                     )
                 _write_fullchain(args.output, result.fullchain_pem)
-                print(f"request_id={result.request_id} names={','.join(result.names)} not_after={result.not_after}")
+                print(f"request_id={result.request_id or 'unknown'} names={','.join(result.names)} not_after={result.not_after}")
                 if result.service_key_path is not None:
                     print(f"service_key={result.service_key_path}")
                 return 0

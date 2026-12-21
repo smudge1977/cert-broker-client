@@ -1,5 +1,8 @@
+import json
+import fcntl
 from pathlib import Path
 import subprocess
+from threading import Event, Thread, current_thread
 
 import pytest
 from cryptography.hazmat.primitives import serialization
@@ -12,6 +15,7 @@ from cert_broker_client.deploy import (
     deploy_nginx,
     deploy_nginx_pair,
 )
+from cert_broker_client.events import event_scope
 from tests.conftest import cert_pem
 
 
@@ -386,3 +390,113 @@ def test_deploy_nginx_pair_retains_active_and_recent_versions(monkeypatch, key, 
     active = (deployment_dir / "current").readlink()
     assert len(versions) == 2
     assert (deployment_dir / active).is_dir()
+
+
+def test_concurrent_deployments_serialize_activation_and_emit_lock_events(
+    monkeypatch, key, tmp_path, capsys
+):
+    first_chain, first_key = _write_pair(tmp_path / "first", key)
+    second_key = ec.generate_private_key(ec.SECP256R1())
+    second_chain, second_key_path = _write_pair(tmp_path / "second", second_key)
+    deployment_dir = tmp_path / "site"
+    first_in_hook = Event()
+    release_first = Event()
+    second_in_hook = Event()
+    second_lock_attempt = Event()
+    errors = []
+    real_flock = fcntl.flock
+
+    def flock(fd, operation):
+        if current_thread().name == "second-deployment" and operation == fcntl.LOCK_EX:
+            second_lock_attempt.set()
+        return real_flock(fd, operation)
+
+    def run(command, check, **kwargs):
+        if command == ["first-validation"]:
+            first_in_hook.set()
+            if not release_first.wait(10):
+                raise TimeoutError("test timed out waiting for release")
+        elif command == ["second-validation"]:
+            second_in_hook.set()
+
+    def deploy(chain, service_key, validation, run_id):
+        try:
+            with event_scope("deploy", run_id):
+                deploy_nginx_pair(
+                    chain,
+                    service_key,
+                    deployment_dir,
+                    ["reload"],
+                    validation_command=[validation],
+                )
+        except Exception as exc:
+            errors.append(exc)
+
+    monkeypatch.setattr("cert_broker_client.deploy.subprocess.run", run)
+    monkeypatch.setattr("cert_broker_client.deploy.fcntl.flock", flock)
+    first = Thread(target=deploy, args=(first_chain, first_key, "first-validation", "first"))
+    second = Thread(
+        target=deploy,
+        args=(second_chain, second_key_path, "second-validation", "second"),
+        name="second-deployment",
+    )
+    first.start()
+    try:
+        assert first_in_hook.wait(10)
+        second.start()
+        assert second_lock_attempt.wait(10)
+        assert not second_in_hook.wait(0.2)
+    finally:
+        release_first.set()
+        first.join(timeout=10)
+        if second.ident is not None:
+            second.join(timeout=10)
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert not errors
+    assert second_in_hook.is_set()
+    assert (deployment_dir / "current" / "fullchain.pem").read_text() == second_chain.read_text()
+    records = [json.loads(line) for line in capsys.readouterr().err.splitlines()]
+    second_events = [record["event"] for record in records if record["run_id"] == "second"]
+    assert "deployment.lock.started" in second_events
+    assert "deployment.lock.completed" in second_events
+
+
+def test_failed_reload_events_report_rollback_without_leaking_hook_output(
+    monkeypatch, key, tmp_path, capsys
+):
+    old_chain, old_key = _write_pair(tmp_path / "old-event", key)
+    new_key = ec.generate_private_key(ec.SECP256R1())
+    new_chain, new_key_path = _write_pair(tmp_path / "new-event", new_key)
+    deployment_dir = tmp_path / "site"
+    monkeypatch.setattr("cert_broker_client.deploy.subprocess.run", lambda *args, **kwargs: None)
+    deploy_nginx_pair(old_chain, old_key, deployment_dir, ["reload"], validation_command=["validate"])
+    calls = 0
+
+    def fail_first_reload(command, check, **kwargs):
+        nonlocal calls
+        if command == ["reload"]:
+            calls += 1
+            if calls == 1:
+                raise subprocess.CalledProcessError(
+                    1, command, output="SECRET KEY MATERIAL", stderr="SECRET KEY MATERIAL"
+                )
+
+    monkeypatch.setattr("cert_broker_client.deploy.subprocess.run", fail_first_reload)
+    with event_scope("deploy", "rollback-run"):
+        with pytest.raises(DeploymentError, match="reload failed"):
+            deploy_nginx_pair(
+                new_chain,
+                new_key_path,
+                deployment_dir,
+                ["reload"],
+                validation_command=["validate"],
+                request_id="req-rollback",
+            )
+    output = capsys.readouterr().err
+    records = [json.loads(line) for line in output.splitlines()]
+    assert all(record["run_id"] == "rollback-run" for record in records)
+    assert any(record["event"] == "nginx.reload.completed" and record["outcome"] == "failure" for record in records)
+    assert any(record["event"] == "deployment.rollback.completed" and record["outcome"] == "success" for record in records)
+    assert any(record.get("request_id") == "req-rollback" for record in records)
+    assert "SECRET KEY MATERIAL" not in output

@@ -12,7 +12,7 @@ This project is not a Dehydrated plugin. Dehydrated drives its own ACME orders, 
 
 - Local service key and CSR management is implemented for one-shot requests; renewal activates an explicitly rotated key only with its matching certificate: [#2](https://github.com/smudge1977/cert-broker-client/issues/2).
 - Expiry-driven renewal, per-certificate locking, daily TOML batch checks and single-certificate CLI invocation are implemented: [#3](https://github.com/smudge1977/cert-broker-client/issues/3).
-- Versioned, atomic nginx certificate/key deployment with rollback and bounded retention is implemented. Generic validation/deploy/reload hooks and broader crash-recovery semantics remain: [#4](https://github.com/smudge1977/cert-broker-client/issues/4).
+- Versioned, atomic certificate/key activation with configurable validation/reload hooks, interrupted-deployment recovery and bounded retention is implemented: [#4](https://github.com/smudge1977/cert-broker-client/issues/4).
 - Multi-certificate TOML configuration and independent per-certificate results are implemented; deeper status/monitoring and operational credential rotation guidance remain: [#5](https://github.com/smudge1977/cert-broker-client/issues/5).
 - Lifecycle and security regression coverage: [#6](https://github.com/smudge1977/cert-broker-client/issues/6).
 - Issued-certificate key/name, validity, server-usage and chain trust validation is implemented: [#8](https://github.com/smudge1977/cert-broker-client/issues/8).
